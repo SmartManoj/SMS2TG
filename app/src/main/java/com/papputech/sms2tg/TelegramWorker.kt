@@ -12,7 +12,7 @@ import java.net.URLEncoder
 import javax.net.ssl.HttpsURLConnection
 
 /**
- * Sends one SMS text to Telegram. Network errors, HTTP 429 and 5xx make WorkManager run it
+ * Sends one SMS text to one Telegram chat. Network errors, HTTP 429 and 5xx make WorkManager run it
  * again later (exponential backoff); other HTTP errors (bad token or chat ID) do not.
  */
 class TelegramWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -21,7 +21,8 @@ class TelegramWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val text = inputData.getString(KEY_TEXT) ?: return@withContext Result.failure()
         val prefs = applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val botToken = prefs.getString("bot_token", "")
-        val chatId = prefs.getString("chat_id", "")
+        // A job that v1.2 queued has no chat ID: it goes to the main chat, as v1.2 sent it.
+        val chatId = inputData.getString(KEY_CHAT_ID) ?: prefs.getString("chat_id", "")
         if (botToken.isNullOrEmpty() || chatId.isNullOrEmpty()) {
             Log.e(TAG, "Bot token or chat ID is not set.")
             return@withContext Result.failure()
@@ -45,17 +46,17 @@ class TelegramWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
                 val code = conn.responseCode
                 if (code == 200) {
-                    Log.i(TAG, "Sent to Telegram (attempt $attempt)")
+                    Log.i(TAG, "Sent to Telegram chat $chatId (attempt $attempt)")
                     return@withContext Result.success()
                 }
                 val error = conn.errorStream?.bufferedReader()?.use { it.readText() }
-                Log.e(TAG, "Telegram HTTP $code (attempt $attempt): $error")
+                Log.e(TAG, "Telegram HTTP $code for chat $chatId (attempt $attempt): $error")
                 if (code == 429 || code >= 500) retryOrFail() else Result.failure()
             } finally {
                 conn.disconnect()
             }
         } catch (e: IOException) {
-            Log.e(TAG, "Telegram send failed (attempt $attempt)", e)
+            Log.e(TAG, "Telegram send to chat $chatId failed (attempt $attempt)", e)
             retryOrFail()
         }
     }
@@ -65,6 +66,7 @@ class TelegramWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
     companion object {
         const val KEY_TEXT = "text"
+        const val KEY_CHAT_ID = "chat_id"
         private const val TAG = "TelegramWorker"
         private const val MAX_ATTEMPTS = 10
     }

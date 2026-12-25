@@ -14,7 +14,6 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import java.util.concurrent.TimeUnit
-import java.util.regex.PatternSyntaxException
 
 const val PREFS = "sms2tg_prefs"
 private const val TAG = "SmsReceiver"
@@ -34,7 +33,8 @@ class SmsReceiver : BroadcastReceiver() {
 }
 
 /**
- * Applies the regex filter and queues the SMS for [TelegramWorker]. Call it from onReceive().
+ * Finds the chats for the SMS (the main regex filter and the rules, see [chatsFor]) and queues
+ * one [TelegramWorker] job for each chat. Call it from onReceive().
  *
  * Do not send from onReceive() itself: once it returns, Android treats the process as an empty
  * cached process, and the low-memory killer can kill it mid-send (an OTP was lost this way on
@@ -43,40 +43,44 @@ class SmsReceiver : BroadcastReceiver() {
 fun BroadcastReceiver.queueTelegramSend(context: Context, sender: String?, body: String) {
     val message = "SMS from $sender: $body"
 
-    val regex = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("regex", "")
-    if (!regex.isNullOrEmpty()) {
-        val matches = try {
-            message.contains(regex.toRegex(RegexOption.IGNORE_CASE))
-        } catch (e: PatternSyntaxException) {
-            Log.e(TAG, "Bad regex filter, not sending: $regex", e)
-            false
-        }
-        if (!matches) {
-            Log.i(TAG, "Message does not match regex, not sending.")
-            return
-        }
+    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val chats = chatsFor(
+        message,
+        mainChatId = prefs.getString("chat_id", "") ?: "",
+        mainRegex = prefs.getString("regex", "") ?: "",
+        rules = loadRules(prefs),
+        onBadRegex = { Log.e(TAG, "Bad regex, it matches nothing: $it") },
+    )
+    if (chats.isEmpty()) {
+        Log.i(TAG, "Message matches no chat, not sending.")
+        return
     }
 
-    val request = OneTimeWorkRequestBuilder<TelegramWorker>()
-        .setInputData(workDataOf(TelegramWorker.KEY_TEXT to message))
-        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-        .apply {
-            // Expedited = start now. Below Android 12 it would need a foreground notification.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+    // One job for each chat: a chat that fails does not stop or repeat the send to the others.
+    val requests = chats.map { chatId ->
+        OneTimeWorkRequestBuilder<TelegramWorker>()
+            .setInputData(
+                workDataOf(TelegramWorker.KEY_TEXT to message, TelegramWorker.KEY_CHAT_ID to chatId)
+            )
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .apply {
+                // Expedited = start now. Below Android 12 it would need a foreground notification.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                }
             }
-        }
-        .build()
+            .build()
+    }
 
-    // enqueue() writes the job to WorkManager's database on a background thread. goAsync() keeps
+    // enqueue() writes the jobs to WorkManager's database on a background thread. goAsync() keeps
     // this broadcast, and with it the process priority, alive until that write is done.
     val pending = goAsync()
-    val operation = WorkManager.getInstance(context).enqueue(request)
+    val operation = WorkManager.getInstance(context).enqueue(requests)
     operation.result.addListener({
         try {
             operation.result.get()
-            Log.i(TAG, "Queued Telegram send ${request.id}")
+            Log.i(TAG, "Queued Telegram send to ${requests.size} chat(s)")
         } catch (e: Exception) {
             Log.e(TAG, "Could not queue Telegram send", e)
         } finally {
